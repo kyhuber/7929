@@ -5,8 +5,8 @@ maintenance app as tools an AI assistant can call: *"what's overdue that I can
 do in 20 minutes?"*, *"add a project to caulk the back door"*, *"is the
 bathroom-clean cadence set right?"*
 
-It runs locally over stdio and talks to the same Supabase database as the web
-app.
+It runs locally over stdio and reads and writes the same SQLite file as the
+web app. Run it on the Mac that hosts the app.
 
 ## What MCP is, briefly
 
@@ -24,9 +24,9 @@ available in conversation with no client-side change.
 
 ## Setup
 
-1. **Credentials.** The server reads `NEXT_PUBLIC_SUPABASE_URL` and
-   `SUPABASE_SERVICE_ROLE_KEY` from `.env.local` in the repo root — the same
-   file `npm run seed` uses. See the security note below.
+1. **Database.** Nothing to configure: the server opens `data/7929.db` in the
+   repo root, the same file the app uses (or `DATABASE_PATH` from `.env.local`,
+   if you set one).
 
 2. **Check it boots**, before wiring it into any client:
 
@@ -35,9 +35,8 @@ available in conversation with no client-side change.
    ```
 
    This spawns the server exactly as a client would, completes the handshake,
-   and prints the tools and resources it advertises. It needs no credentials —
-   tool *listing* and the PRD resource work without a database, so a failure
-   here is a wiring problem, not a config one.
+   and prints the tools and resources it advertises. A failure here is a
+   wiring problem, not a config one.
 
 3. **Register it.** In Claude Code, from the repo root:
 
@@ -100,20 +99,13 @@ The scheme is `home://`, not `7929://`: a URI scheme may not start with a digit
 (RFC 3986), and the SDK parses resource URIs with `new URL()`, so a digit-led
 scheme lists fine and then fails at read time with `Invalid URL`.
 
-## Security note — this uses the service-role key
+## Security note
 
-The web app authenticates as a signed-in user and relies on row-level security.
-A local MCP server has no browser session, so it uses the **service-role key**,
-which **bypasses RLS entirely**.
-
-That's acceptable here because 7929 is single-owner by design (PRD §3) and this
-server runs as a local subprocess over stdio, never bound to a network port.
-Two things follow:
-
-- `.env.local` must stay out of git (`.gitignore` already covers `.env*`).
-- Don't turn this into a remote HTTP server by swapping the transport. That
-  would put an unauthenticated, RLS-bypassing endpoint on the network. A remote
-  MCP server needs real auth, which this deliberately doesn't have.
+The server has full read/write access to the database file and no
+authentication. That's fine for a local subprocess over stdio, which is how
+it runs. Don't turn it into a remote HTTP server by swapping the transport:
+that would put an unauthenticated endpoint on the network. A remote MCP server
+needs real auth, which this deliberately doesn't have.
 
 ## How it stays honest
 
@@ -125,14 +117,14 @@ implementation of the app:
 2. **Writes go through `src/lib/mutations.ts`**, shared with the React context.
    That module owns the rule that completing a task writes *both* a
    `completions` row and `tasks.last_completed_at`; `src/lib/completion.test.ts`
-   pins it, including the rollback when only half the write succeeds.
+   pins it. Both writes run in one SQLite transaction, so they land together or not at all.
 
 ## Files
 
 | File | Role |
 |---|---|
 | `server.ts` | Tool and resource registration, stdio transport |
-| `db.ts` | Service-role Supabase client |
+| `db.ts` | Opens the shared SQLite database |
 | `paths.ts` | Finding the project root from any working directory |
 | `lookup.ts` | Resolving a task from a name the model typed |
 | `analysis.ts` | Cadence-vs-reality interval statistics (pure) |

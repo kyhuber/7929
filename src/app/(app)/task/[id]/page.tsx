@@ -1,6 +1,6 @@
 "use client";
 
-import { use, useEffect, useMemo, useState } from "react";
+import { use, useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
@@ -17,7 +17,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
 import { CategoryIcon } from "@/components/category-icon";
-import { createClient } from "@/lib/supabase/client";
+import { fetchCompletions } from "@/app/actions";
 import {
   dueInfo,
   formatCadence,
@@ -44,26 +44,23 @@ export default function TaskDetailPage({
     setArchived,
     updateTask,
   } = useTasks();
-  const supabase = useMemo(() => createClient(), []);
   const [history, setHistory] = useState<Completion[] | null>(null);
 
   const task = tasks.find((t) => t.id === id);
 
   useEffect(() => {
     let cancelled = false;
-    supabase
-      .from("completions")
-      .select("*")
-      .eq("task_id", id)
-      .order("completed_at", { ascending: false })
-      .limit(10)
-      .then(({ data }) => {
-        if (!cancelled) setHistory((data as Completion[]) ?? []);
+    fetchCompletions(id, 10)
+      .then((rows) => {
+        if (!cancelled) setHistory(rows);
+      })
+      .catch(() => {
+        if (!cancelled) setHistory([]);
       });
     return () => {
       cancelled = true;
     };
-  }, [supabase, id, task?.last_completed_at, task?.status]);
+  }, [id, task?.last_completed_at, task?.status]);
 
   if (loading) {
     return <div className="h-40 animate-pulse rounded-xl bg-card" />;

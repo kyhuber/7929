@@ -1,26 +1,16 @@
 /**
- * One-time seed from PRD §9. Run after applying the migration:
+ * One-time seed from PRD §9, for starting from an empty database:
  *
  *   npm run seed
  *
- * Uses the service-role key from .env.local (never shipped to the client).
- * Refuses to run against a non-empty tasks table.
+ * Moving over from Supabase? Use `npm run import-supabase` instead — it brings
+ * your real tasks and history. Refuses to run against a non-empty tasks table.
  */
-import { createClient } from "@supabase/supabase-js";
 import { config } from "dotenv";
+import { databasePath, getDb } from "../src/lib/db";
+import { createTask, type NewTask } from "../src/lib/mutations";
 
-config({ path: ".env.local" });
-
-const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
-const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
-if (!url || !serviceKey) {
-  console.error(
-    "Missing NEXT_PUBLIC_SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY in .env.local"
-  );
-  process.exit(1);
-}
-
-const supabase = createClient(url, serviceKey);
+config({ path: ".env.local", quiet: true });
 
 const daysAgo = (n: number) => {
   const d = new Date();
@@ -292,28 +282,18 @@ const tasks: Seed[] = [
 ];
 
 async function main() {
-  const { count, error: countErr } = await supabase
-    .from("tasks")
-    .select("*", { count: "exact", head: true });
-  if (countErr) {
-    console.error("Could not check tasks table:", countErr.message);
-    console.error("Did you run supabase/migrations/0001_init.sql first?");
-    process.exit(1);
-  }
-  if ((count ?? 0) > 0) {
-    console.error(
-      `tasks table already has ${count} rows — refusing to seed twice.`
-    );
+  const db = getDb();
+  const { count } = db.prepare("select count(*) as count from tasks").get() as {
+    count: number;
+  };
+  if (count > 0) {
+    console.error(`tasks table already has ${count} rows — refusing to seed twice.`);
     process.exit(1);
   }
 
-  const { error } = await supabase.from("tasks").insert(tasks);
-  if (error) {
-    console.error("Seed failed:", error.message);
-    process.exit(1);
-  }
+  for (const t of tasks) await createTask(db, t as NewTask);
 
-  console.log(`Seeded ${tasks.length} tasks.`);
+  console.log(`Seeded ${tasks.length} tasks into ${databasePath()}.`);
   console.log(
     "First open should show a manageable set: a few due, a couple coming up, the backlog visible."
   );

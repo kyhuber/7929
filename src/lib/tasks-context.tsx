@@ -9,8 +9,8 @@ import {
   useState,
 } from "react";
 import { toast } from "sonner";
-import { createClient } from "@/lib/supabase/client";
-import * as db from "@/lib/mutations";
+import * as actions from "@/app/actions";
+import * as rules from "@/lib/task-rules";
 import type { Task } from "@/lib/types";
 
 interface TasksContextValue {
@@ -22,7 +22,7 @@ interface TasksContextValue {
   snoozeTask: (task: Task, days: number) => Promise<void>;
   clearSnooze: (task: Task) => Promise<void>;
   setArchived: (task: Task, archived: boolean) => Promise<void>;
-  createTask: (data: db.NewTask) => Promise<Task | null>;
+  createTask: (data: rules.NewTask) => Promise<Task | null>;
   updateTask: (id: string, patch: Partial<Task>) => Promise<boolean>;
 }
 
@@ -37,19 +37,21 @@ export function useTasks(): TasksContextValue {
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 export function TasksProvider({ children }: { children: React.ReactNode }) {
-  const supabase = useMemo(() => createClient(), []);
   const [tasks, setTasks] = useState<Task[]>([]);
   const [loading, setLoading] = useState(true);
 
   const refresh = useCallback(async () => {
     try {
-      setTasks(await db.fetchTasks(supabase));
+      const res = await fetch("/api/tasks", { cache: "no-store" });
+      const body = await res.json();
+      if (!res.ok) throw new Error(body?.error ?? "Couldn't load tasks");
+      setTasks(body as Task[]);
     } catch (e) {
       toast.error(message(e));
     } finally {
       setLoading(false);
     }
-  }, [supabase]);
+  }, []);
 
   useEffect(() => {
     refresh();
@@ -66,7 +68,7 @@ export function TasksProvider({ children }: { children: React.ReactNode }) {
       const before = tasks.find((t) => t.id === id);
       patchLocal(id, patch);
       try {
-        await db.updateTask(supabase, id, patch);
+        await actions.updateTask(id, patch);
         return true;
       } catch (e) {
         if (before) patchLocal(id, before);
@@ -74,18 +76,18 @@ export function TasksProvider({ children }: { children: React.ReactNode }) {
         return false;
       }
     },
-    [supabase, tasks, patchLocal]
+    [tasks, patchLocal]
   );
 
   const completeWithUndo = useCallback(
     async (task: Task) => {
-      const previous = db.completionUndoState(task);
+      const previous = rules.completionUndoState(task);
       const completedAt = new Date().toISOString();
-      patchLocal(task.id, db.completionPatch(task, completedAt));
+      patchLocal(task.id, rules.completionPatch(task, completedAt));
 
       let completionId: string;
       try {
-        ({ completionId } = await db.completeTask(supabase, task, { completedAt }));
+        ({ completionId } = await actions.completeTask(task, { completedAt }));
       } catch (e) {
         patchLocal(task.id, previous);
         toast.error(message(e));
@@ -99,7 +101,7 @@ export function TasksProvider({ children }: { children: React.ReactNode }) {
           onClick: async () => {
             patchLocal(task.id, previous);
             try {
-              await db.undoCompletion(supabase, task.id, completionId, previous);
+              await actions.undoCompletion(task.id, completionId, previous);
             } catch (e) {
               toast.error(message(e));
               refresh();
@@ -108,12 +110,12 @@ export function TasksProvider({ children }: { children: React.ReactNode }) {
         },
       });
     },
-    [supabase, patchLocal, refresh]
+    [patchLocal, refresh]
   );
 
   const snoozeTask = useCallback(
     async (task: Task, days: number) => {
-      const ok = await updateTask(task.id, { snooze_until: db.snoozeUntil(days) });
+      const ok = await updateTask(task.id, { snooze_until: rules.snoozeUntil(days) });
       if (ok) toast(`${task.name} snoozed ${days} days`);
     },
     [updateTask]
@@ -137,9 +139,9 @@ export function TasksProvider({ children }: { children: React.ReactNode }) {
   );
 
   const createTask = useCallback(
-    async (data: db.NewTask) => {
+    async (data: rules.NewTask) => {
       try {
-        const created = await db.createTask(supabase, data);
+        const created = await actions.createTask(data);
         setTasks((prev) => [...prev, created]);
         return created;
       } catch (e) {
@@ -147,7 +149,7 @@ export function TasksProvider({ children }: { children: React.ReactNode }) {
         return null;
       }
     },
-    [supabase]
+    []
   );
 
   const value = useMemo(

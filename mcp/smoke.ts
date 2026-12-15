@@ -4,8 +4,8 @@
  *
  *   npm run mcp:check
  *
- * Runs without Supabase credentials — tool *listing* and the PRD resource need
- * no database, so this verifies the wiring even before .env.local is filled in.
+ * Opens the same database as the app (creating an empty one if there is none),
+ * so list_today below exercises a real read.
  * Use it after changing a tool definition, rather than restarting Claude
  * Desktop to find out whether the server still boots.
  */
@@ -16,7 +16,7 @@ import { projectRoot } from "./paths";
 
 async function main() {
   // Absolute script path, but the *server's* cwd is left as-is on purpose: the
-  // server has to find .env.local and the PRD by walking up to the project
+  // server has to find the database and the PRD by walking up to the project
   // root, not by trusting cwd. Running this from a subdirectory proves it does.
   const transport = new StdioClientTransport({
     command: "npx",
@@ -44,8 +44,7 @@ async function main() {
   const body = entry && "text" in entry ? String(entry.text) : "";
   console.log(`\nPRD resource: ${body.length} chars, starts "${body.slice(0, 40)}…"`);
 
-  // Exercises a real tool path. With credentials this returns the Today view;
-  // without them it should fail with the actionable env-var message, not a crash.
+  // Exercises a real tool path against the database.
   const today = await client.callTool({ name: "list_today", arguments: {} });
   const first = (today.content as { text?: string }[])[0]?.text ?? "";
   console.log(`\nlist_today ${today.isError ? "(error)" : "(ok)"}: ${first.split("\n")[0]}`);

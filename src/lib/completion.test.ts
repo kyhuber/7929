@@ -4,122 +4,132 @@
  * `tasks.last_completed_at`. If either half can go missing, due-ness and the
  * history-based cadence analysis silently drift apart.
  *
- * These use a stand-in for the Supabase query builder so the rule is pinned
- * without needing a database.
+ * These run against a real, in-memory SQLite database with the app's schema.
  */
-import { describe, expect, it } from "vitest";
-import { completeTask, undoCompletion, type Db } from "./mutations";
+import { beforeEach, describe, expect, it } from "vitest";
+import { openDb, type Db } from "./db";
+import {
+  completeTask,
+  createTask,
+  fetchCompletions,
+  fetchTask,
+  fetchTasks,
+  undoCompletion,
+  updateTask,
+} from "./mutations";
+import type { Task } from "./types";
 
-interface Call {
-  table: string;
-  op: "insert" | "update" | "delete";
-  payload?: Record<string, unknown>;
-}
+let db: Db;
+let task: Task;
 
-function fakeDb(fail: { insert?: boolean; taskUpdate?: boolean } = {}) {
-  const calls: Call[] = [];
-  const db = {
-    from(table: string) {
-      return {
-        insert(payload: Record<string, unknown>) {
-          calls.push({ table, op: "insert", payload });
-          return {
-            select: () => ({
-              single: async () =>
-                fail.insert
-                  ? { data: null, error: { message: "insert boom" } }
-                  : { data: { id: "completion-1" }, error: null },
-            }),
-          };
-        },
-        update(payload: Record<string, unknown>) {
-          calls.push({ table, op: "update", payload });
-          return {
-            eq: async () =>
-              fail.taskUpdate && table === "tasks"
-                ? { error: { message: "update boom" } }
-                : { error: null },
-          };
-        },
-        delete() {
-          calls.push({ table, op: "delete" });
-          return { eq: async () => ({ error: null }) };
-        },
-      };
-    },
-  } as unknown as Db;
-  return { db, calls };
-}
+beforeEach(async () => {
+  db = openDb(":memory:");
+  task = await createTask(db, {
+    kind: "recurring",
+    name: "Bathroom clean",
+    category: "bathroom",
+    base_interval_days: 7,
+    steps: ["Scrub", "Mop"],
+    seasonal_overrides: [{ months: [6, 7], interval_days: 5 }],
+    active_months: null,
+    snooze_until: "2026-05-08T00:00:00.000Z",
+  });
+});
 
-const task = { id: "task-1", kind: "recurring" as const };
+describe("createTask / fetchTasks", () => {
+  it("round-trips arrays and JSON fields", async () => {
+    const [loaded] = await fetchTasks(db);
+    expect(loaded).toMatchObject({
+      id: task.id,
+      steps: ["Scrub", "Mop"],
+      seasonal_overrides: [{ months: [6, 7], interval_days: 5 }],
+      active_months: null,
+      status: "active",
+    });
+    expect(loaded.created_at).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+  });
+
+  it("rejects a recurring task with no interval, as the schema requires", async () => {
+    await expect(
+      createTask(db, { kind: "recurring", name: "x", category: "admin" })
+    ).rejects.toThrow(/Couldn't add/);
+  });
+});
 
 describe("completeTask", () => {
   it("writes the history row and the due-ness bump together", async () => {
-    const { db, calls } = fakeDb();
     const result = await completeTask(db, task, { notes: "grout dingy" });
 
-    expect(calls).toHaveLength(2);
-    expect(calls[0]).toMatchObject({
-      table: "completions",
-      op: "insert",
-      payload: { task_id: "task-1", notes: "grout dingy" },
+    const history = await fetchCompletions(db, task.id);
+    expect(history).toEqual([
+      {
+        id: result.completionId,
+        task_id: task.id,
+        completed_at: result.completedAt,
+        notes: "grout dingy",
+      },
+    ]);
+    const after = await fetchTask(db, task.id);
+    expect(after).toMatchObject({
+      last_completed_at: result.completedAt,
+      snooze_until: null,
     });
-    expect(calls[1]).toMatchObject({
-      table: "tasks",
-      op: "update",
-      payload: { last_completed_at: result.completedAt, snooze_until: null },
-    });
-    expect(result.completionId).toBe("completion-1");
   });
 
   it("marks a project done rather than restarting an interval", async () => {
-    const { db, calls } = fakeDb();
-    await completeTask(db, { id: "p1", kind: "project" });
-    expect(calls[1].payload).toMatchObject({ status: "done" });
+    const project = await createTask(db, {
+      kind: "project",
+      name: "Caulk back door",
+      category: "exterior",
+    });
+    await completeTask(db, project);
+    expect((await fetchTask(db, project.id))?.status).toBe("done");
   });
 
-  it("removes the history row when the task update fails", async () => {
-    const { db, calls } = fakeDb({ taskUpdate: true });
-    await expect(completeTask(db, task)).rejects.toThrow(/update boom/);
-
-    // insert → failed update → compensating delete, so no orphan completion.
-    expect(calls.map((c) => `${c.table}.${c.op}`)).toEqual([
-      "completions.insert",
-      "tasks.update",
-      "completions.delete",
-    ]);
-  });
-
-  it("never touches the task when the history row fails to write", async () => {
-    const { db, calls } = fakeDb({ insert: true });
-    await expect(completeTask(db, task)).rejects.toThrow(/insert boom/);
-    expect(calls.map((c) => `${c.table}.${c.op}`)).toEqual(["completions.insert"]);
+  it("writes nothing when the task doesn't exist", async () => {
+    await expect(completeTask(db, { id: "missing", kind: "recurring" })).rejects.toThrow(
+      /Couldn't complete/
+    );
+    const { n } = db.prepare("select count(*) as n from completions").get() as { n: number };
+    expect(n).toBe(0);
   });
 
   it("honours a caller-supplied completion time", async () => {
-    const { db, calls } = fakeDb();
     const at = "2026-06-01T00:00:00.000Z";
     const result = await completeTask(db, task, { completedAt: at });
     expect(result.completedAt).toBe(at);
-    expect(calls[0].payload).toMatchObject({ completed_at: at });
+    expect((await fetchCompletions(db, task.id))[0].completed_at).toBe(at);
   });
 });
 
 describe("undoCompletion", () => {
   it("drops the history row and restores the overwritten fields", async () => {
-    const { db, calls } = fakeDb();
     const previous = {
-      last_completed_at: "2026-05-01T00:00:00.000Z",
-      snooze_until: null,
-      status: "active" as const,
+      last_completed_at: task.last_completed_at,
+      snooze_until: task.snooze_until,
+      status: task.status,
     };
-    await undoCompletion(db, "task-1", "completion-1", previous);
+    const { completionId } = await completeTask(db, task);
+    await undoCompletion(db, task.id, completionId, previous);
 
-    expect(calls).toEqual(
-      expect.arrayContaining([
-        { table: "completions", op: "delete" },
-        { table: "tasks", op: "update", payload: previous },
-      ])
-    );
+    expect(await fetchCompletions(db, task.id)).toEqual([]);
+    expect(await fetchTask(db, task.id)).toMatchObject(previous);
+  });
+});
+
+describe("updateTask", () => {
+  it("ignores fields that aren't columns", async () => {
+    await updateTask(db, task.id, { name: "Bathroom deep clean", id: "nope" } as Partial<Task>);
+    expect((await fetchTask(db, task.id))?.name).toBe("Bathroom deep clean");
+  });
+});
+
+describe("rows returned to the browser", () => {
+  it("are plain objects, which server actions can serialize", async () => {
+    await completeTask(db, task);
+    const [t] = await fetchTasks(db);
+    const [c] = await fetchCompletions(db, task.id);
+    expect(Object.getPrototypeOf(t)).toBe(Object.prototype);
+    expect(Object.getPrototypeOf(c)).toBe(Object.prototype);
   });
 });
