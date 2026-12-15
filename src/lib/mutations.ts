@@ -8,29 +8,108 @@
  * Do one without the other and the tuning analysis quietly stops matching the
  * app.
  *
+ * The read and write functions need the SQLite database (src/lib/db.ts), so
+ * they run on the server only: the app reaches them through server actions
+ * (src/app/actions.ts), the MCP server calls them directly. The pure helpers
+ * (completionPatch, snoozeUntil, …) are safe anywhere.
+ *
  * Everything here throws on failure. Callers decide what that looks like:
  * the app rolls back its optimistic patch and toasts, the MCP server returns
  * an error result to the model.
  */
-import type { SupabaseClient } from "@supabase/supabase-js";
-import type { SeasonalOverride, Task, TaskCategory, TaskPriority } from "./types";
+import { randomUUID } from "node:crypto";
+import { transaction, type Db } from "./db";
+import type { Completion, Task } from "./types";
+import type { NewTask } from "./task-rules";
 
-/** Both `@supabase/ssr`'s browser client and a service-role node client fit. */
-export type Db = SupabaseClient;
+export type { Db };
+export * from "./task-rules";
+import { completionPatch, snoozeUntil } from "./task-rules";
 
-function fail(action: string, error: { message: string } | null): never {
-  throw new Error(`${action}: ${error?.message ?? "unknown error"}`);
+// ------------------------------------------------------------ row mapping
+
+/** Columns stored as JSON text rather than as plain values. */
+const JSON_COLUMNS = ["steps", "seasonal_overrides", "active_months"] as const;
+
+/** Every column a caller may write. Anything else in a patch is ignored. */
+const WRITABLE_COLUMNS = [
+  "kind",
+  "name",
+  "category",
+  "steps",
+  "base_interval_days",
+  "seasonal_overrides",
+  "active_months",
+  "est_minutes",
+  "last_completed_at",
+  "snooze_until",
+  "priority",
+  "status",
+  "location",
+  "materials",
+  "notes",
+] as const;
+
+type Row = Record<string, unknown>;
+
+function rowToTask(row: Row): Task {
+  const task = { ...row } as Row;
+  for (const col of JSON_COLUMNS) {
+    const raw = task[col];
+    task[col] = typeof raw === "string" ? JSON.parse(raw) : null;
+  }
+  task.steps ??= [];
+  return task as unknown as Task;
+}
+
+/** A patch as SQL column → value, with JSON columns serialized. */
+function toColumns(patch: Partial<Task>): Record<string, string | number | null> {
+  const out: Record<string, string | number | null> = {};
+  for (const col of WRITABLE_COLUMNS) {
+    if (!(col in patch)) continue;
+    const value = (patch as Row)[col];
+    if ((JSON_COLUMNS as readonly string[]).includes(col)) {
+      out[col] = value == null ? (col === "steps" ? "[]" : null) : JSON.stringify(value);
+    } else {
+      out[col] = (value ?? null) as string | number | null;
+    }
+  }
+  return out;
+}
+
+function updateRow(db: Db, id: string, patch: Partial<Task>): void {
+  const cols = toColumns(patch);
+  const names = Object.keys(cols);
+  if (names.length === 0) return;
+  const sets = names.map((n) => `${n} = ?`).join(", ");
+  const result = db
+    .prepare(`update tasks set ${sets} where id = ?`)
+    .run(...names.map((n) => cols[n]), id);
+  if (result.changes === 0) throw new Error("Task not found");
+}
+
+function wrap<T>(action: string, fn: () => T): T {
+  try {
+    return fn();
+  } catch (e) {
+    const detail = e instanceof Error ? e.message : String(e);
+    throw new Error(`${action}: ${detail}`);
+  }
 }
 
 // ---------------------------------------------------------------- reads
 
 export async function fetchTasks(db: Db): Promise<Task[]> {
-  const { data, error } = await db
-    .from("tasks")
-    .select("*")
-    .order("created_at", { ascending: true });
-  if (error) fail("Couldn't load tasks", error);
-  return (data as Task[]) ?? [];
+  return wrap("Couldn't load tasks", () =>
+    (db.prepare("select * from tasks order by created_at, rowid").all() as Row[]).map(
+      rowToTask
+    )
+  );
+}
+
+export async function fetchTask(db: Db, id: string): Promise<Task | null> {
+  const row = db.prepare("select * from tasks where id = ?").get(id) as Row | undefined;
+  return row ? rowToTask(row) : null;
 }
 
 /** Completion history for one task, most recent first. */
@@ -38,40 +117,23 @@ export async function fetchCompletions(
   db: Db,
   taskId: string,
   limit = 10
-): Promise<{ id: string; completed_at: string; notes: string | null }[]> {
-  const { data, error } = await db
-    .from("completions")
-    .select("id, completed_at, notes")
-    .eq("task_id", taskId)
-    .order("completed_at", { ascending: false })
-    .limit(limit);
-  if (error) fail("Couldn't load history", error);
-  return data ?? [];
+): Promise<Completion[]> {
+  return wrap(
+    "Couldn't load history",
+    () =>
+      db
+        .prepare(
+          `select id, task_id, completed_at, notes from completions
+            where task_id = ? order by completed_at desc limit ?`
+        )
+        .all(taskId, limit)
+        // node:sqlite rows have a null prototype, which server actions refuse
+        // to serialize; copy into plain objects.
+        .map((row) => ({ ...row }) as unknown as Completion)
+  );
 }
 
 // ------------------------------------------------------------ completion
-
-/** The fields a completion changes. Projects drop off the list; recurring
- *  tasks restart their interval and lose any snooze. */
-export function completionPatch(
-  task: Pick<Task, "kind">,
-  completedAt: string
-): Partial<Task> {
-  return task.kind === "project"
-    ? { status: "done", last_completed_at: completedAt }
-    : { last_completed_at: completedAt, snooze_until: null };
-}
-
-/** The subset of a task that a completion overwrites — enough to undo it. */
-export function completionUndoState(
-  task: Pick<Task, "last_completed_at" | "snooze_until" | "status">
-): Partial<Task> {
-  return {
-    last_completed_at: task.last_completed_at,
-    snooze_until: task.snooze_until,
-    status: task.status,
-  };
-}
 
 export interface CompletionResult {
   completionId: string;
@@ -80,11 +142,8 @@ export interface CompletionResult {
 }
 
 /**
- * Record a completion: history row + due-ness bump, together.
- *
- * Not a transaction — Supabase's REST API has no multi-statement transaction —
- * so on a partial failure we roll the history row back by hand rather than
- * leave a completion pointing at a task that never advanced.
+ * Record a completion: history row + due-ness bump, in one transaction, so
+ * there is never a completion pointing at a task that didn't advance.
  */
 export async function completeTask(
   db: Db,
@@ -93,21 +152,18 @@ export async function completeTask(
 ): Promise<CompletionResult> {
   const completedAt = opts.completedAt ?? new Date().toISOString();
   const patch = completionPatch(task, completedAt);
+  const completionId = randomUUID();
 
-  const { data: completion, error: cErr } = await db
-    .from("completions")
-    .insert({ task_id: task.id, completed_at: completedAt, notes: opts.notes ?? null })
-    .select("id")
-    .single();
-  if (cErr) fail("Couldn't complete", cErr);
+  wrap("Couldn't complete", () =>
+    transaction(db, () => {
+      db.prepare(
+        "insert into completions (id, task_id, completed_at, notes) values (?, ?, ?, ?)"
+      ).run(completionId, task.id, completedAt, opts.notes ?? null);
+      updateRow(db, task.id, patch);
+    })
+  );
 
-  const { error: tErr } = await db.from("tasks").update(patch).eq("id", task.id);
-  if (tErr) {
-    await db.from("completions").delete().eq("id", completion.id);
-    fail("Couldn't complete", tErr);
-  }
-
-  return { completionId: completion.id, patch, completedAt };
+  return { completionId, patch, completedAt };
 }
 
 /** Reverse a completion: drop the history row, restore the task fields. */
@@ -117,21 +173,15 @@ export async function undoCompletion(
   completionId: string,
   previous: Partial<Task>
 ): Promise<void> {
-  const [{ error: cErr }, { error: tErr }] = await Promise.all([
-    db.from("completions").delete().eq("id", completionId),
-    db.from("tasks").update(previous).eq("id", taskId),
-  ]);
-  if (cErr || tErr) fail("Couldn't undo", cErr ?? tErr);
+  wrap("Couldn't undo", () =>
+    transaction(db, () => {
+      db.prepare("delete from completions where id = ?").run(completionId);
+      updateRow(db, taskId, previous);
+    })
+  );
 }
 
 // --------------------------------------------------------------- writes
-
-/** PRD §6: snoozing suppresses a task from Today without touching interval math. */
-export function snoozeUntil(days: number, from: Date = new Date()): string {
-  const until = new Date(from);
-  until.setDate(until.getDate() + days);
-  return until.toISOString();
-}
 
 export async function snoozeTask(db: Db, taskId: string, days: number): Promise<string> {
   const until = snoozeUntil(days);
@@ -144,70 +194,17 @@ export async function updateTask(
   id: string,
   patch: Partial<Task>
 ): Promise<void> {
-  const { error } = await db.from("tasks").update(patch).eq("id", id);
-  if (error) fail("Save failed", error);
+  wrap("Save failed", () => updateRow(db, id, patch));
 }
-
-export type NewTask = Omit<Partial<Task>, "id" | "created_at"> &
-  Pick<Task, "kind" | "name" | "category">;
 
 export async function createTask(db: Db, input: NewTask): Promise<Task> {
-  const { data, error } = await db.from("tasks").insert(input).select("*").single();
-  if (error) fail("Couldn't add", error);
-  return data as Task;
-}
-
-/** Quick-add for the project backlog (PRD §7.2): name is the only real input. */
-export function projectDefaults(input: {
-  name: string;
-  est_minutes?: number | null;
-  category?: TaskCategory;
-  priority?: TaskPriority;
-  location?: string | null;
-  materials?: string | null;
-  notes?: string | null;
-}): NewTask {
-  return {
-    kind: "project",
-    name: input.name,
-    category: input.category ?? "admin",
-    priority: input.priority ?? "soon",
-    est_minutes: input.est_minutes ?? null,
-    location: input.location ?? null,
-    materials: input.materials ?? null,
-    notes: input.notes ?? null,
-    steps: [],
-  };
-}
-
-export interface CadencePatch {
-  base_interval_days?: number | null;
-  seasonal_overrides?: SeasonalOverride[] | null;
-  active_months?: number[] | null;
-}
-
-/** Rejects the shapes the DB check constraint would reject anyway, but with a
- *  message a model can act on instead of a Postgres error string. */
-export function validateCadence(
-  task: Pick<Task, "kind">,
-  patch: CadencePatch
-): string | null {
-  if (task.kind !== "recurring") return "Only recurring tasks have a cadence.";
-  if ("base_interval_days" in patch && patch.base_interval_days == null) {
-    return "A recurring task needs a base_interval_days.";
-  }
-  if (patch.base_interval_days != null && patch.base_interval_days < 1) {
-    return "base_interval_days must be at least 1.";
-  }
-  for (const o of patch.seasonal_overrides ?? []) {
-    if (!o.months?.length) return "Each seasonal override needs at least one month.";
-    if (o.months.some((m) => m < 1 || m > 12)) {
-      return "Override months must be 1–12.";
-    }
-    if (!(o.interval_days >= 1)) return "Override interval_days must be at least 1.";
-  }
-  if (patch.active_months?.some((m) => m < 1 || m > 12)) {
-    return "active_months must be 1–12.";
-  }
-  return null;
+  return wrap("Couldn't add", () => {
+    const id = randomUUID();
+    const cols = { ...toColumns(input), id, created_at: new Date().toISOString() };
+    const names = Object.keys(cols);
+    db.prepare(
+      `insert into tasks (${names.join(", ")}) values (${names.map(() => "?").join(", ")})`
+    ).run(...names.map((n) => cols[n as keyof typeof cols]));
+    return rowToTask(db.prepare("select * from tasks where id = ?").get(id) as Row);
+  });
 }

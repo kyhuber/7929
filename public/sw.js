@@ -6,7 +6,7 @@
 const SHELL_CACHE = "shell-v1";
 const DATA_CACHE = "data-v1";
 
-self.addEventListener("install", (event) => {
+self.addEventListener("install", () => {
   self.skipWaiting();
 });
 
@@ -31,13 +31,13 @@ self.addEventListener("fetch", (event) => {
 
   const url = new URL(request.url);
 
-  // Supabase REST reads: network-first, fall back to last-loaded data.
-  if (url.hostname.endsWith(".supabase.co") && url.pathname.startsWith("/rest/")) {
+  if (url.origin !== self.location.origin) return;
+
+  // Data reads (/api/tasks): network-first, fall back to last-loaded data.
+  if (url.pathname.startsWith("/api/")) {
     event.respondWith(networkFirst(request, DATA_CACHE));
     return;
   }
-
-  if (url.origin !== self.location.origin) return;
 
   // Page navigations: network-first so fresh deploys win, cache when offline.
   if (request.mode === "navigate") {
